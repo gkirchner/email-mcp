@@ -166,3 +166,70 @@ describe('ImapService', () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Calendar part decoding
+// ---------------------------------------------------------------------------
+
+describe('decodeBodyPart', () => {
+  const ics =
+    'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Möbel Käse\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n';
+
+  it('decodes base64 with line breaks', async () => {
+    const { decodeBodyPart } = await import('./imap.service.js');
+    const b64 = Buffer.from(ics, 'utf-8')
+      .toString('base64')
+      .replace(/(.{20})/g, '$1\r\n');
+    expect(decodeBodyPart(Buffer.from(b64), 'base64', 'utf-8')).toBe(ics);
+  });
+
+  it('decodes quoted-printable', async () => {
+    const { decodeBodyPart } = await import('./imap.service.js');
+    const qp = 'SUMMARY:M=C3=B6bel =\r\nKaese';
+    expect(decodeBodyPart(Buffer.from(qp), 'quoted-printable', 'utf-8')).toBe(
+      'SUMMARY:Möbel Kaese',
+    );
+  });
+
+  it('passes 7bit/8bit through and respects charset', async () => {
+    const { decodeBodyPart } = await import('./imap.service.js');
+    expect(decodeBodyPart(Buffer.from(ics), '7bit', 'utf-8')).toBe(ics);
+    expect(decodeBodyPart(Buffer.from([0x4d, 0xf6]), '8bit', 'iso-8859-1')).toBe('Mö');
+  });
+});
+
+describe('getCalendarParts', () => {
+  it('finds base64 octet-stream .ics attachments and decodes them', async () => {
+    const ics = 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n';
+    const client = createMockImapClient();
+    client.fetch = vi.fn().mockImplementation((_id: string, query: Record<string, unknown>) =>
+      (async function* gen() {
+        if (query.bodyStructure) {
+          yield {
+            bodyStructure: {
+              type: 'multipart',
+              subtype: 'mixed',
+              childNodes: [
+                { part: '1', type: 'text', subtype: 'plain' },
+                {
+                  part: '2',
+                  type: 'application',
+                  subtype: 'octet-stream',
+                  encoding: 'base64',
+                  parameters: { name: 'invite.ics' },
+                },
+              ],
+            },
+          };
+        } else {
+          yield { bodyParts: new Map([['2', Buffer.from(Buffer.from(ics).toString('base64'))]]) };
+        }
+      }()),
+    );
+    const connections = {
+      getImapClient: vi.fn().mockResolvedValue(client),
+    } as unknown as IConnectionManager;
+    const svc = new ImapService(connections);
+    expect(await svc.getCalendarParts('a', 'INBOX', '1')).toEqual([ics]);
+  });
+});
