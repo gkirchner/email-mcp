@@ -51,6 +51,40 @@ function hasAttachments(bodyStructure: unknown): boolean {
   return false;
 }
 
+interface CalendarPartRef {
+  partId: string;
+  /** Content-Transfer-Encoding from the body structure (e.g. base64, quoted-printable). */
+  encoding: string;
+  charset: string;
+}
+
+/**
+ * Decode a raw MIME body part according to its Content-Transfer-Encoding.
+ * IMAP returns body parts undecoded, so base64 / quoted-printable calendar
+ * invitations must be decoded before ICS parsing.
+ */
+export function decodeBodyPart(buf: Buffer, encoding?: string, charset?: string): string {
+  const enc = (encoding ?? '').trim().toLowerCase();
+  let bytes: Buffer;
+  if (enc === 'base64') {
+    bytes = Buffer.from(buf.toString('latin1').replace(/[^A-Za-z0-9+/=_-]/g, ''), 'base64');
+  } else if (enc === 'quoted-printable') {
+    const text = buf
+      .toString('latin1')
+      .replace(/=\r?\n/g, '')
+      .replace(/=([0-9A-Fa-f]{2})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+    bytes = Buffer.from(text, 'latin1');
+  } else {
+    bytes = buf;
+  }
+  const cs = (charset ?? 'utf-8').trim().toLowerCase();
+  try {
+    return new TextDecoder(cs).decode(bytes);
+  } catch {
+    return bytes.toString('utf-8');
+  }
+}
+
 function extractAttachments(bodyStructure: unknown): AttachmentMeta[] {
   const attachments: AttachmentMeta[] = [];
   if (!bodyStructure || typeof bodyStructure !== 'object') return attachments;
@@ -1707,11 +1741,11 @@ export default class ImapService {
         const structure = (msg as unknown as Record<string, unknown>).bodyStructure;
         const parts = this.findCalendarParts(structure);
 
-        // Fetch each calendar part
-        for (const partId of parts) {
+        // Fetch each calendar part and decode its transfer encoding
+        for (const part of parts) {
           for await (const partMsg of client.fetch(
             emailId,
-            { uid: true, bodyParts: [partId] },
+            { uid: true, bodyParts: [part.partId] },
             { uid: true },
           )) {
             const bodyParts = (partMsg as unknown as Record<string, unknown>).bodyParts as
@@ -1719,7 +1753,7 @@ export default class ImapService {
               | undefined;
             if (bodyParts) {
               bodyParts.forEach((buf) => {
-                icsContents.push(buf.toString('utf-8'));
+                icsContents.push(decodeBodyPart(buf, part.encoding, part.charset));
               });
             }
           }
@@ -1736,31 +1770,35 @@ export default class ImapService {
   /**
    * Recursively find body parts with text/calendar content type.
    */
-  private findCalendarParts(structure: unknown, prefix = ''): string[] {
+  private findCalendarParts(structure: unknown, prefix = ''): CalendarPartRef[] {
     if (!structure || typeof structure !== 'object') return [];
     const s = structure as Record<string, unknown>;
-    const parts: string[] = [];
+    const parts: CalendarPartRef[] = [];
 
     const type = (s.type as string | undefined)?.toLowerCase() ?? '';
     const subtype = (s.subtype as string | undefined)?.toLowerCase() ?? '';
-    const disposition = (s.disposition as string | undefined)?.toLowerCase() ?? '';
+    const mime = s.type && s.subtype ? `${type}/${subtype}` : type;
+    const params = (s.parameters ?? {}) as Record<string, string>;
+    const dispParams = (s.dispositionParameters ?? {}) as Record<string, string>;
+    const filename = (dispParams.filename ?? params.name ?? '').toLowerCase();
 
-    // Check for text/calendar part
-    if (type === 'text' && subtype === 'calendar') {
-      const partId = s.part as string | undefined;
-      if (partId) parts.push(partId);
-      else if (prefix) parts.push(prefix);
-    }
+    // text/calendar (also legacy application/ics) or any part named *.ics,
+    // regardless of disposition (inline or attachment) or generic MIME type
+    // such as application/octet-stream.
+    const isCalendar =
+      mime === 'text/calendar' ||
+      mime === 'application/ics' ||
+      mime === 'application/x-ics' ||
+      filename.endsWith('.ics');
 
-    // Check for .ics attachment
-    if (disposition === 'attachment' && typeof s.dispositionParameters === 'object') {
-      const params = s.dispositionParameters as Record<string, string>;
-      const filename = params.filename ?? '';
-      if (filename.toLowerCase().endsWith('.ics')) {
-        const partId = s.part as string | undefined;
-        if (partId) parts.push(partId);
-        else if (prefix) parts.push(prefix);
-      }
+    if (isCalendar && !Array.isArray(s.childNodes)) {
+      const ownPart = s.part as string | undefined;
+      const partId = ownPart && ownPart.length > 0 ? ownPart : prefix || '1';
+      parts.push({
+        partId,
+        encoding: (s.encoding as string | undefined) ?? '',
+        charset: params.charset ?? 'utf-8',
+      });
     }
 
     // Recurse into child nodes
