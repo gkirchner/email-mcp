@@ -1732,31 +1732,35 @@ export default class ImapService {
     try {
       const icsContents: string[] = [];
 
-      // Fetch body structure
-      for await (const msg of client.fetch(
+      // Fetch body structure. Use fetchOne (not a nested for-await over
+      // client.fetch): imapflow serialises commands per connection, so issuing
+      // a second fetch inside the loop of the first deadlocks.
+      const structMsg = await client.fetchOne(
         emailId,
         { uid: true, bodyStructure: true },
         { uid: true },
-      )) {
-        const structure = (msg as unknown as Record<string, unknown>).bodyStructure;
-        const parts = this.findCalendarParts(structure);
+      );
+      const structure = structMsg
+        ? (structMsg as unknown as Record<string, unknown>).bodyStructure
+        : undefined;
+      const parts = this.findCalendarParts(structure);
 
-        // Fetch each calendar part and decode its transfer encoding
-        for (const part of parts) {
-          for await (const partMsg of client.fetch(
-            emailId,
-            { uid: true, bodyParts: [part.partId] },
-            { uid: true },
-          )) {
-            const bodyParts = (partMsg as unknown as Record<string, unknown>).bodyParts as
+      // Fetch each calendar part sequentially and decode its transfer encoding
+      for (const part of parts) {
+        const partMsg = await client.fetchOne(
+          emailId,
+          { uid: true, bodyParts: [part.partId] },
+          { uid: true },
+        );
+        const bodyParts = partMsg
+          ? ((partMsg as unknown as Record<string, unknown>).bodyParts as
               | Map<string, Buffer>
-              | undefined;
-            if (bodyParts) {
-              bodyParts.forEach((buf) => {
-                icsContents.push(decodeBodyPart(buf, part.encoding, part.charset));
-              });
-            }
-          }
+              | undefined)
+          : undefined;
+        if (bodyParts) {
+          bodyParts.forEach((buf) => {
+            icsContents.push(decodeBodyPart(buf, part.encoding, part.charset));
+          });
         }
       }
 
