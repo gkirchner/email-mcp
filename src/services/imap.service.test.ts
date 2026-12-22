@@ -202,34 +202,34 @@ describe('getCalendarParts', () => {
   it('finds base64 octet-stream .ics attachments and decodes them', async () => {
     const ics = 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n';
     const client = createMockImapClient();
-    client.fetch = vi.fn().mockImplementation((_id: string, query: Record<string, unknown>) =>
-      (async function* gen() {
+    const fetchOne = vi
+      .fn()
+      .mockImplementation(async (_id: string, query: Record<string, unknown>) => {
         if (query.bodyStructure) {
-          yield {
+          return {
             bodyStructure: {
-              type: 'multipart',
-              subtype: 'mixed',
+              type: 'multipart/mixed',
               childNodes: [
-                { part: '1', type: 'text', subtype: 'plain' },
+                { part: '1', type: 'text/plain' },
                 {
                   part: '2',
-                  type: 'application',
-                  subtype: 'octet-stream',
+                  type: 'application/octet-stream',
                   encoding: 'base64',
                   parameters: { name: 'invite.ics' },
                 },
               ],
             },
           };
-        } else {
-          yield { bodyParts: new Map([['2', Buffer.from(Buffer.from(ics).toString('base64'))]]) };
         }
-      }()),
-    );
+        return { bodyParts: new Map([['2', Buffer.from(Buffer.from(ics).toString('base64'))]]) };
+      });
+    Object.assign(client, { fetchOne });
     const connections = {
       getImapClient: vi.fn().mockResolvedValue(client),
     } as unknown as IConnectionManager;
     const svc = new ImapService(connections);
     expect(await svc.getCalendarParts('a', 'INBOX', '1')).toEqual([ics]);
+    // regression: never use the streaming fetch (nested fetch deadlocks imapflow)
+    expect(client.fetch).not.toHaveBeenCalled();
   });
 });
