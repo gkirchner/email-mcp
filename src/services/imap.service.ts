@@ -1421,6 +1421,10 @@ export default class ImapService {
       const range = uidList.join(',');
       const messages: Email[] = [];
 
+      // Collect first, convert afterwards: messageToEmail issues further IMAP
+      // commands (client.download). Running them inside the fetch loop would
+      // deadlock, because imapflow serialises commands per connection.
+      const rawMessages: Record<string, unknown>[] = [];
       // eslint-disable-next-line no-restricted-syntax
       for await (const msg of client.fetch(
         range,
@@ -1433,9 +1437,13 @@ export default class ImapService {
         },
         { uid: true },
       )) {
-        const raw = msg as unknown as Record<string, unknown>;
-        const uid = raw.uid as number;
-        messages.push(await messageToEmail(raw, client, uid));
+        rawMessages.push(msg as unknown as Record<string, unknown>);
+      }
+
+      // eslint-disable-next-line no-restricted-syntax
+      for (const raw of rawMessages) {
+        // eslint-disable-next-line no-await-in-loop
+        messages.push(await messageToEmail(raw, client, raw.uid as number));
       }
 
       // Sort chronologically

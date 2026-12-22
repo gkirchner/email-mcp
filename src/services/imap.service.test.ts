@@ -233,3 +233,36 @@ describe('getCalendarParts', () => {
     expect(client.fetch).not.toHaveBeenCalled();
   });
 });
+
+describe('getThread', () => {
+  it('does not run IMAP commands while the fetch stream is still open', async () => {
+    const ctx = createMockImapClient();
+    let fetchOpen = false;
+    let downloadDuringFetch = false;
+    const source = Buffer.from('Subject: x\r\nMessage-ID: <a@b>\r\n\r\nhello');
+    async function* stream() {
+      fetchOpen = true;
+      try {
+        yield { uid: 7, envelope: { subject: 'x', messageId: '<a@b>' }, flags: [], source };
+        yield { uid: 8, envelope: { subject: 'y', messageId: '<c@d>' }, flags: [], source };
+      } finally {
+        fetchOpen = false;
+      }
+    }
+    Object.assign(ctx, {
+      search: vi.fn().mockResolvedValue([7, 8]),
+      fetchOne: vi.fn().mockResolvedValue({ uid: 7, envelope: {}, source }),
+      fetch: vi.fn().mockImplementation(() => stream()),
+      download: vi.fn().mockImplementation(async () => {
+        if (fetchOpen) downloadDuringFetch = true;
+        return null;
+      }),
+    });
+    const svc = new ImapService({
+      getImapClient: vi.fn().mockResolvedValue(ctx),
+    } as unknown as IConnectionManager);
+    const result = await svc.getThread('a', '<a@b>');
+    expect(result.messageCount).toBe(2);
+    expect(downloadDuringFetch).toBe(false);
+  });
+});
